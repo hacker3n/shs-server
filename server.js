@@ -8,6 +8,7 @@ const { Pool } = require('pg');
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
+const crypto = require('crypto');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -19,6 +20,10 @@ const DATABASE_URL = process.env.DATABASE_URL || NEON_DEFAULT_URL;
 const pool = new Pool({
   connectionString: DATABASE_URL,
   ssl: { rejectUnauthorized: false }
+});
+
+pool.on('error', (err) => {
+  console.error('[PG POOL IDLE ERROR]', err.message);
 });
 
 app.use(express.json({ limit: '10mb' }));
@@ -75,6 +80,33 @@ async function initDb() {
         plan_name VARCHAR(100),
         updated_at TIMESTAMP DEFAULT NOW()
       );
+      CREATE TABLE IF NOT EXISTS clients (
+        phone VARCHAR(40) PRIMARY KEY,
+        tags JSONB DEFAULT '{}'::jsonb,
+        user_tags JSONB DEFAULT '{}'::jsonb,
+        reviews JSONB DEFAULT '[]'::jsonb,
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS custom_events (
+        id SERIAL PRIMARY KEY,
+        title VARCHAR(255) NOT NULL,
+        place VARCHAR(255) DEFAULT 'Chișinău',
+        lat DOUBLE PRECISION,
+        lon DOUBLE PRECISION,
+        starts_ms BIGINT NOT NULL,
+        ends_ms BIGINT NOT NULL,
+        people INTEGER,
+        note VARCHAR(255) DEFAULT '',
+        status VARCHAR(30) DEFAULT 'active',
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS kv (
+        name TEXT PRIMARY KEY,
+        data JSONB DEFAULT '{}'::jsonb,
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      );
+      ALTER TABLE clients ADD COLUMN IF NOT EXISTS user_tags JSONB DEFAULT '{}'::jsonb;
+      ALTER TABLE clients ADD COLUMN IF NOT EXISTS reviews JSONB DEFAULT '[]'::jsonb;
       ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS radar_valid_until TIMESTAMP;
       ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS cancel_valid_until TIMESTAMP;
       ALTER TABLE devices ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION;
@@ -86,6 +118,7 @@ async function initDb() {
       UPDATE devices SET model = 'Lenovo Legion Y700 gen4' WHERE device_id = 'acd8baad0dd2b78e';
       UPDATE devices SET model = 'Google Pixel' WHERE device_id = 'a4ed3e0f12bbea0c';
     `);
+    await migrateKvClientsToSql();
     console.log('[DB] Schemă inițializată cu succes');
   } catch (err) {
     console.error('[DB INIT ERROR]', err.message);
@@ -291,112 +324,709 @@ async function setAppConfigKey(key, value) {
 }
 
 // ============================================================================
+// MOTOR PROPRIU SHS: CLIENȚI (NEON DB), AEROPORT CHIȘINĂU LIVE & EVENIMENTE
 // ============================================================================
-// INTEGRATION RAILWAY (Original Taxi Radar Sync & Community Data Hub)
-// ============================================================================
-const RAILWAY_HOST = 'https://taxi-radar-license-production.up.railway.app';
 
-let railwaySession = {
-  deviceId: null,
-  expires: 0
+function normalizeMoldovaPhone(raw) {
+  if (!raw) return '';
+  let digits = String(raw).replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.startsWith('3730') && digits.length === 12) {
+    digits = '373' + digits.slice(4);
+  }
+  if (digits.length === 9 && digits.startsWith('0')) {
+    digits = '373' + digits.slice(1);
+  } else if (digits.length === 8) {
+    digits = '373' + digits;
+  }
+  return '+' + digits;
+}
+
+function mapLegacyTagKey(k) {
+  const clean = String(k || '').trim();
+  const low = clean.toLowerCase();
+  if (low === 'client bun' || low === 'fără probleme' || low === 'fara probleme') return 'ok';
+  if (low === 'bacșiș' || low === 'bacsis') return 'plus';
+  if (low === 'problematic') return 'rude';
+  if (low === 'nu răspunde' || low === 'nu raspunde') return 'noshow';
+  return clean;
+}
+
+async function migrateKvClientsToSql() {
+  try {
+    const kvRes = await dbQuery("SELECT data FROM kv WHERE name = 'clients'");
+    if (!kvRes.rows.length || !kvRes.rows[0].data) return;
+    const kvClients = kvRes.rows[0].data;
+
+    const allExistingRes = await dbQuery('SELECT * FROM clients');
+    const existingMap = new Map();
+    for (const row of allExistingRes.rows) {
+      existingMap.set(row.phone, row);
+    }
+
+    let migrated = 0;
+
+    for (const [rawKey, val] of Object.entries(kvClients)) {
+      if (!val || typeof val !== 'object') continue;
+      const phone = normalizeMoldovaPhone(rawKey);
+      if (!phone || phone.length < 9 || phone.length > 15) continue;
+
+      const rawTags = val.tags && typeof val.tags === 'object' ? val.tags : {};
+      const rawUserTags = val.userTags && typeof val.userTags === 'object' ? val.userTags : {};
+      const rawReviews = Array.isArray(val.reviews) ? val.reviews : [];
+
+      if (Object.keys(rawTags).length === 0 && rawReviews.length === 0) continue;
+
+      const mappedTags = {};
+      for (const [tk, cnt] of Object.entries(rawTags)) {
+        const mk = mapLegacyTagKey(tk);
+        const n = Number(cnt) || 0;
+        if (mk && n > 0) mappedTags[mk] = Math.max(mappedTags[mk] || 0, n);
+      }
+
+      const mappedUserTags = {};
+      for (const [devId, arr] of Object.entries(rawUserTags)) {
+        if (Array.isArray(arr) && arr.length > 0) {
+          mappedUserTags[devId] = [...new Set(arr.map(mapLegacyTagKey).filter(Boolean))];
+        }
+      }
+
+      if (!existingMap.has(phone)) {
+        await dbQuery(
+          'INSERT INTO clients (phone, tags, user_tags, reviews, updated_at) VALUES ($1, $2::jsonb, $3::jsonb, $4::jsonb, NOW()) ON CONFLICT (phone) DO NOTHING',
+          [phone, JSON.stringify(mappedTags), JSON.stringify(mappedUserTags), JSON.stringify(rawReviews)]
+        );
+        existingMap.set(phone, { phone, tags: mappedTags, user_tags: mappedUserTags, reviews: rawReviews });
+        migrated++;
+      } else {
+        const ex = existingMap.get(phone);
+        const exTags = ex.tags || {};
+        const exUserTags = ex.user_tags || {};
+        const exReviews = Array.isArray(ex.reviews) ? ex.reviews : [];
+
+        let changed = false;
+        const mergedTags = { ...exTags };
+        for (const [k, v] of Object.entries(mappedTags)) {
+          if (!mergedTags[k]) {
+            mergedTags[k] = v;
+            changed = true;
+          }
+        }
+        const mergedUserTags = { ...exUserTags };
+        for (const [k, v] of Object.entries(mappedUserTags)) {
+          if (!mergedUserTags[k]) {
+            mergedUserTags[k] = v;
+            changed = true;
+          }
+        }
+        const seenTexts = new Set(exReviews.map(r => (r.text || '').trim()));
+        const mergedReviews = [...exReviews];
+        for (const r of rawReviews) {
+          const t = (r && r.text ? String(r.text) : '').trim();
+          if (t && !seenTexts.has(t)) {
+            seenTexts.add(t);
+            mergedReviews.push(r);
+            changed = true;
+          }
+        }
+        if (changed) {
+          await dbQuery(
+            'UPDATE clients SET tags = $2::jsonb, user_tags = $3::jsonb, reviews = $4::jsonb WHERE phone = $1',
+            [phone, JSON.stringify(mergedTags), JSON.stringify(mergedUserTags), JSON.stringify(mergedReviews)]
+          );
+          existingMap.set(phone, { phone, tags: mergedTags, user_tags: mergedUserTags, reviews: mergedReviews });
+        }
+      }
+    }
+    if (migrated > 0) {
+      console.log(`[CLIENTS MIGRATION] ${migrated} clienți restaurați în tabela SQL clients.`);
+    }
+  } catch (err) {
+    console.error('[CLIENTS MIGRATION ERROR]', err.message);
+  }
+}
+
+async function recordContestClient(deviceId, rawPhone) {
+  try {
+    if (!deviceId || deviceId === 'unknown' || !rawPhone) return;
+    const phone = normalizeMoldovaPhone(rawPhone);
+    if (!phone || phone.length < 9) return;
+
+    const kvRes = await dbQuery("SELECT data FROM kv WHERE name = 'contest_drivers'");
+    const drivers = (kvRes.rows.length > 0 && kvRes.rows[0].data && typeof kvRes.rows[0].data === 'object')
+      ? kvRes.rows[0].data
+      : {};
+
+    if (!drivers[deviceId]) {
+      drivers[deviceId] = { clients: [], last_updated: new Date().toISOString() };
+    }
+    if (!Array.isArray(drivers[deviceId].clients)) {
+      drivers[deviceId].clients = [];
+    }
+    if (!drivers[deviceId].clients.includes(phone)) {
+      drivers[deviceId].clients.push(phone);
+      drivers[deviceId].last_updated = new Date().toISOString();
+      await dbQuery(
+        "INSERT INTO kv (name, data, updated_at) VALUES ('contest_drivers', $1::jsonb, NOW()) ON CONFLICT (name) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()",
+        [JSON.stringify(drivers)]
+      );
+    }
+  } catch (err) {
+    console.error('[CONTEST RECORD ERROR]', err.message);
+  }
+}
+
+const KNOWN_AIRPORT_IATAS = new Set([
+  'IST', 'SAW', 'OTP', 'BBU', 'FCO', 'CIA', 'MXP', 'BGY', 'LIN', 'LTN', 'LGW', 'STN',
+  'LHR', 'MUC', 'FRA', 'VIE', 'WAW', 'WMI', 'BCN', 'TLV', 'PRG', 'BLQ', 'VCE', 'TSF',
+  'CDG', 'ORY', 'BVA', 'NCE', 'MAD', 'VLC', 'LIS', 'DUB', 'ATH', 'AYT', 'HRG', 'SSH',
+  'DXB', 'BUD', 'BER', 'DTM', 'EIN', 'BRU', 'CRL', 'TRN', 'PSA', 'NAP', 'CTA', 'BRI',
+  'VRN', 'FLR', 'GOA', 'ZRH', 'GVA', 'AMS', 'CPH', 'LCA', 'HER', 'BOJ', 'VAR', 'SOF',
+  'RMI', 'PMO', 'AHO', 'IAS', 'CLJ'
+]);
+
+const RO_MONTHS = {
+  ian: 1, ianuarie: 1,
+  feb: 2, februarie: 2,
+  mar: 3, martie: 3,
+  apr: 4, aprilie: 4,
+  mai: 5,
+  iun: 6, iunie: 6,
+  iul: 7, iulie: 7,
+  aug: 8, august: 8,
+  sep: 9, sept: 9, septembrie: 9,
+  oct: 10, octombrie: 10,
+  noi: 11, nov: 11, noiembrie: 11,
+  dec: 12, decembrie: 12
 };
 
-async function getRailwayActiveDeviceId() {
-  const now = Date.now();
-  if (railwaySession.deviceId && railwaySession.expires > now + 3600000) {
-    return railwaySession.deviceId;
+function getChisinauNowParts() {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/Chisinau',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+  }).formatToParts(new Date());
+  const map = {};
+  for (const p of parts) map[p.type] = p.value;
+  return {
+    year: Number(map.year),
+    month: Number(map.month),
+    day: Number(map.day),
+    hour: Number(map.hour),
+    minute: Number(map.minute)
+  };
+}
+
+function getChisinauOffsetIso(year, month, day) {
+  try {
+    const probe = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+    const tzName = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Europe/Chisinau',
+      timeZoneName: 'longOffset'
+    }).formatToParts(probe).find(p => p.type === 'timeZoneName')?.value || 'GMT+02:00';
+    const m = tzName.match(/([+-]\d{2}:\d{2})/);
+    return m ? m[1] : '+02:00';
+  } catch (e) {
+    return '+02:00';
   }
+}
+
+function chisinauEpochMs(year, month, day, hour, minute) {
+  const pad = n => String(n).padStart(2, '0');
+  const off = getChisinauOffsetIso(year, month, day);
+  return new Date(`${year}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(minute)}:00${off}`).getTime();
+}
+
+function formatEpochChisinau(epochMs) {
+  const fp = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/Chisinau',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+  }).formatToParts(new Date(epochMs));
+  const fm = {};
+  for (const p of fp) fm[p.type] = p.value;
+  return `${fm.year}-${fm.month}-${fm.day} ${fm.hour}:${fm.minute}`;
+}
+
+function parseAvionioRows(html, nowParts) {
+  const rowRe = /<tr class="tt-row([^"]*)">([\s\S]*?)<\/tr>/g;
+  const out = [];
+  const now = Date.now();
+  let m;
+  while ((m = rowRe.exec(html)) !== null) {
+    const cls = m[1] || '';
+    if (cls.includes('tt-child') || cls.includes('tt-hide')) continue;
+    const row = m[2];
+    const getTd = (c) => {
+      const r = row.match(new RegExp(`<td class="[^"]*\\b${c}\\b[^"]*">([\\s\\S]*?)<\\/td>`));
+      return r ? r[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim() : '';
+    };
+    const schedTime = getTd('tt-t');
+    const dateRaw = getTd('tt-d');
+    const iata = getTd('tt-i').toUpperCase();
+    const city = getTd('tt-ap');
+    const rawFl = getTd('tt-f').replace(/\s+/g, '');
+    const flight = rawFl.replace(/^([A-Z0-9]{2})(\d+)$/i, '$1 $2').toUpperCase();
+    const statusRaw = getTd('tt-s');
+
+    if (!/^\d{2}:\d{2}$/.test(schedTime) || !flight) continue;
+
+    let year = nowParts.year;
+    let month = nowParts.month;
+    let day = nowParts.day;
+    const dm = dateRaw.toLowerCase().match(/(\d{1,2})\s+([a-zăâîșț]+)/);
+    if (dm) {
+      day = Number(dm[1]);
+      month = RO_MONTHS[dm[2].replace(/\./g, '')] || month;
+      if (nowParts.month === 12 && month === 1) year += 1;
+      else if (nowParts.month === 1 && month === 12) year -= 1;
+    }
+
+    const [sh, sm] = schedTime.split(':').map(Number);
+    let finalEpoch = chisinauEpochMs(year, month, day, sh, sm);
+    let approx = false;
+    let delayed = cls.includes('warn') || cls.includes('delayed') || /întârz|delayed/i.test(statusRaw);
+    let status = '';
+
+    const timeInStatus = statusRaw.match(/(\d{2}):(\d{2})/);
+    if (cls.includes('landed') || /aterizat|landed/i.test(statusRaw)) {
+      status = 'landed';
+      if (timeInStatus) {
+        let lEpoch = chisinauEpochMs(year, month, day, Number(timeInStatus[1]), Number(timeInStatus[2]));
+        if (lEpoch - finalEpoch > 12 * 3600 * 1000) lEpoch -= 24 * 3600 * 1000;
+        if (finalEpoch - lEpoch > 12 * 3600 * 1000) lEpoch += 24 * 3600 * 1000;
+        finalEpoch = lEpoch;
+      }
+    } else if (cls.includes('canceled') || cls.includes('cancelled') || /anulat|cancel/i.test(statusRaw)) {
+      status = 'cancelled';
+    } else if (timeInStatus && /estimat|expected|en-route/i.test(statusRaw)) {
+      let eEpoch = chisinauEpochMs(year, month, day, Number(timeInStatus[1]), Number(timeInStatus[2]));
+      if (eEpoch - finalEpoch > 12 * 3600 * 1000) eEpoch -= 24 * 3600 * 1000;
+      if (finalEpoch - eEpoch > 12 * 3600 * 1000) eEpoch += 24 * 3600 * 1000;
+      if (eEpoch - finalEpoch >= 15 * 60 * 1000) delayed = true;
+      finalEpoch = eEpoch;
+      if (finalEpoch < now - 10 * 60 * 1000) {
+        status = 'landed';
+        approx = false;
+      } else {
+        approx = true;
+        if (finalEpoch - now <= 4 * 3600 * 1000) status = 'en-route';
+      }
+    } else if (finalEpoch < now - 15 * 60 * 1000) {
+      status = 'landed';
+    } else if (cls.includes('enroute')) {
+      status = 'en-route';
+    }
+
+    const timeFormatted = formatEpochChisinau(finalEpoch);
+    const fromVal = KNOWN_AIRPORT_IATAS.has(iata) ? iata : (city || iata);
+
+    out.push({
+      flight,
+      from: fromVal,
+      time: timeFormatted,
+      status,
+      approx,
+      delayed,
+      _iata: iata,
+      _epoch: finalEpoch
+    });
+  }
+  return out;
+}
+
+async function fetchChisinauAirportFlights() {
+  const fetchFn = typeof fetch === 'function' ? fetch : (await import('node-fetch')).default;
+  const headers = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' };
+  const nowParts = getChisinauNowParts();
+  let all = [];
 
   try {
-    const crypto = require('crypto');
-    const newId = crypto.randomBytes(8).toString('hex');
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 6000) : null;
-
-    const fetchFn = typeof fetch === 'function' ? fetch : (await import('node-fetch')).default;
-    const resp = await fetchFn(`${RAILWAY_HOST}/api/request-trial`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json; charset=utf-8',
-        'User-Agent': 'okhttp/4.12.0'
-      },
-      body: JSON.stringify({ device_id: newId }),
-      signal: controller ? controller.signal : undefined
+    const curRes = await fetchFn('https://www.avionio.com/widget/ro/rmo/arrivals', {
+      headers,
+      signal: AbortSignal.timeout(8000)
     });
-    if (timer) clearTimeout(timer);
-
-    if (resp && resp.ok) {
-      const data = await resp.json();
-      if (data && data.valid && data.expires) {
-        railwaySession.deviceId = newId;
-        railwaySession.expires = new Date(data.expires).getTime();
-        console.log(`[RAILWAY BRIDGE] Sesiune nouă activată: ${newId}, expiră: ${data.expires}`);
-        return newId;
+    if (curRes.ok) {
+      const curHtml = await curRes.text();
+      all = parseAvionioRows(curHtml, nowParts);
+      const prevM = curHtml.match(/class="prev-flights[^"]*"[^>]*data-ts="(\d+)"/);
+      if (prevM) {
+        try {
+          const prevRes = await fetchFn(`https://www.avionio.com/widget/ro/rmo/arrivals?ts=${prevM[1]}&page=-1`, {
+            headers,
+            signal: AbortSignal.timeout(7000)
+          });
+          if (prevRes.ok) {
+            const prevHtml = await prevRes.text();
+            all = parseAvionioRows(prevHtml, nowParts).concat(all);
+          }
+        } catch (e) {}
       }
     }
   } catch (err) {
-    console.error('[RAILWAY BRIDGE] Eroare obținere sesiune:', err.message);
+    console.error('[AIRPORT AVIONIO ERROR]', err.message);
   }
 
-  return railwaySession.deviceId || '1b2417c368f936eb';
+  // Fallback secundar FlightStats dacă Avionio nu răspunde
+  if (all.length === 0) {
+    try {
+      const fsRes = await fetchFn('https://www.flightstats.com/v2/flight-tracker/arrivals/RMO', {
+        headers,
+        signal: AbortSignal.timeout(8000)
+      });
+      if (fsRes.ok) {
+        const fsHtml = await fsRes.text();
+        const nextM = fsHtml.match(/__NEXT_DATA__\s*=\s*(\{[\s\S]*?\});__NEXT_LOADED_PAGES__/);
+        if (nextM) {
+          const parsed = JSON.parse(nextM[1]);
+          const list = parsed?.props?.initialState?.flightTracker?.route?.flights || [];
+          const pad = n => String(n).padStart(2, '0');
+          const datePrefix = `${nowParts.year}-${pad(nowParts.month)}-${pad(nowParts.day)}`;
+          for (const item of list) {
+            const t24 = item?.arrivalTime?.time24;
+            const iata = (item?.airport?.fs || '').toUpperCase();
+            const city = item?.airport?.city || iata;
+            const fl = `${item?.carrier?.fs || ''} ${item?.carrier?.flightNumber || ''}`.trim();
+            if (!t24 || !fl) continue;
+            const [hh, mm] = t24.split(':').map(Number);
+            const ep = chisinauEpochMs(nowParts.year, nowParts.month, nowParts.day, hh, mm);
+            all.push({
+              flight: fl,
+              from: KNOWN_AIRPORT_IATAS.has(iata) ? iata : city,
+              time: `${datePrefix} ${t24}`,
+              status: ep < Date.now() - 10 * 60 * 1000 ? 'landed' : '',
+              approx: false,
+              delayed: false,
+              _iata: iata,
+              _epoch: ep
+            });
+          }
+        }
+      }
+    } catch (err) {
+      console.error('[AIRPORT FALLBACK ERROR]', err.message);
+    }
+  }
+
+  const seenFlight = new Set();
+  const seenOriginSlot = new Set();
+  const now = Date.now();
+  const filtered = [];
+
+  for (const f of all) {
+    const fKey = `${f.flight}_${f.time.slice(0, 13)}`;
+    const oKey = `${f._iata}_${f.time}`;
+    if (seenFlight.has(fKey) || seenOriginSlot.has(oKey)) continue;
+    seenFlight.add(fKey);
+    seenOriginSlot.add(oKey);
+
+    if (now - f._epoch > 2.5 * 3600 * 1000) continue;
+    if (f._epoch - now > 18 * 3600 * 1000) continue;
+
+    const { _iata, _epoch, ...clean } = f;
+    filtered.push(clean);
+  }
+
+  filtered.sort((a, b) => a.time.localeCompare(b.time));
+  return filtered;
 }
 
-async function activateRailwayTrial(deviceId) {
-  try {
-    const fetchFn = typeof fetch === 'function' ? fetch : (await import('node-fetch')).default;
-    const resp = await fetchFn(`${RAILWAY_HOST}/api/request-trial`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json; charset=utf-8', 'User-Agent': 'okhttp/4.12.0' },
-      body: JSON.stringify({ device_id: deviceId })
+// Evidența live a șoferilor SHS la Aeroport & Coada pe tarife (Econom / Confort / Confort+)
+const airportPings = new Map(); // deviceId -> timestampMs
+const airportTaxiReadings = {
+  econom: [],
+  comfort: [],
+  comfortplus: []
+};
+
+function recordTaxiQueuePayload(deviceId, body) {
+  const now = Date.now();
+  const dev = (deviceId || 'driver').trim();
+  const items = [];
+
+  if (body && Array.isArray(body.readings)) {
+    for (const r of body.readings) {
+      if (r && r.tariff) items.push(r);
+    }
+  } else if (body && body.tariff) {
+    items.push(body);
+  }
+
+  for (const r of items) {
+    const t = String(r.tariff || '').toLowerCase();
+    if (!airportTaxiReadings[t]) continue;
+    airportTaxiReadings[t] = airportTaxiReadings[t].filter(
+      x => x.deviceId !== dev && (now - x.ts) < 90 * 60 * 1000
+    );
+    airportTaxiReadings[t].unshift({
+      deviceId: dev,
+      cars_from: r.place_from != null ? Number(r.place_from) : (r.cars_from != null ? Number(r.cars_from) : null),
+      cars_to: r.place_to != null ? Number(r.place_to) : (r.cars_to != null ? Number(r.cars_to) : null),
+      wait_min: r.wait_min != null ? Number(r.wait_min) : null,
+      ts: now
     });
-    if (resp && resp.ok) {
-      const d = await resp.json();
-      return d.valid;
+  }
+}
+
+function getTaxiQueueSummary() {
+  const now = Date.now();
+  const out = { econom: null, comfort: null, comfortplus: null };
+  for (const t of ['econom', 'comfort', 'comfortplus']) {
+    const valid = airportTaxiReadings[t].filter(x => (now - x.ts) < 90 * 60 * 1000);
+    airportTaxiReadings[t] = valid;
+    if (valid.length > 0) {
+      const latest = valid[0];
+      out[t] = {
+        cars_from: latest.cars_from,
+        cars_to: latest.cars_to,
+        wait_min: latest.wait_min,
+        age_min: Math.max(0, Math.round((now - latest.ts) / 60000)),
+        drivers: valid.length
+      };
+    }
+  }
+  return out;
+}
+
+function haversineMeters(lat1, lon1, lat2, lon2) {
+  const toRad = d => (d * Math.PI) / 180;
+  const R = 6371000;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+async function countActiveAirportDrivers() {
+  const now = Date.now();
+  const activeSet = new Set();
+  for (const [devId, ts] of airportPings.entries()) {
+    if (now - ts < 30 * 60 * 1000) activeSet.add(devId);
+    else airportPings.delete(devId);
+  }
+  try {
+    const gpsRes = await dbQuery(`
+      SELECT device_id, lat, lng
+      FROM devices
+      WHERE lat IS NOT NULL AND lng IS NOT NULL
+        AND location_updated_at > NOW() - INTERVAL '30 minutes'
+    `);
+    for (const row of gpsRes.rows) {
+      if (haversineMeters(Number(row.lat), Number(row.lng), 46.935, 28.933) <= 1200) {
+        activeSet.add(row.device_id);
+      }
     }
   } catch (e) {}
-  return false;
+  return activeSet.size;
 }
 
-async function fetchFromRailway(pathStr, payload, isRetry = false) {
+// Geocodare & Capacități Săli de Concerte / Evenimente Chișinău
+const CHISINAU_VENUES = [
+  { re: /arena\s*chi[sș]in[aă]u|chisinau\s*arena/i, name: 'Arena Chișinău', lat: 47.0789, lon: 28.8758, people: 4000 },
+  { re: /palatul\s*na[tț]ional|nicolae\s*sulac/i, name: 'Palatul Național „Nicolae Sulac”', lat: 47.0247, lon: 28.8318, people: 1800 },
+  { re: /palatul\s*republicii/i, name: 'Palatul Republicii', lat: 47.0244, lon: 28.8282, people: 900 },
+  { re: /maria\s*bie[sș]u|oper[aă]\s*[sș]i\s*balet|оперы\s*и\s*балета/i, name: 'Teatrul Național de Operă și Balet „Maria Bieșu”', lat: 47.0260, lon: 28.8301, people: 1200 },
+  { re: /mihai\s*eminescu|михая\s*эминеску/i, name: 'Teatrul Național „Mihai Eminescu”', lat: 47.0217, lon: 28.8355, people: 450 },
+  { re: /ionesco|ионеско/i, name: 'Teatrul „Eugene Ionesco”', lat: 47.0118, lon: 28.8492, people: 350 },
+  { re: /cehov|чехов/i, name: 'Teatrul Dramatic „A. P. Cehov”', lat: 47.0227, lon: 28.8375, people: 450 },
+  { re: /luceaf[aă]rul|лучафэрул/i, name: 'Teatrul „Luceafărul”', lat: 47.0209, lon: 28.8384, people: 400 },
+  { re: /geneza\s*art/i, name: 'Teatrul „Geneza Art”', lat: 47.0378, lon: 28.8594, people: 250 },
+  { re: /f[aă]r[aă]\s*nume|ginta\s*latin[aă]/i, name: 'Teatrul Fără Nume („Ginta Latină”)', lat: 47.0222, lon: 28.8256, people: 350 },
+  { re: /strada\s*trandafirilor|улицы\s*роз|хармелин/i, name: 'Teatrul „De pe Strada Trandafirilor”', lat: 46.9964, lon: 28.8576, people: 300 },
+  { re: /satiricus|caragiale|сатирикус/i, name: 'Teatrul „Satiricus I. L. Caragiale”', lat: 47.0211, lon: 28.8364, people: 400 },
+  { re: /licurici|ликурич/i, name: 'Teatrul „Licurici”', lat: 47.0241, lon: 28.8266, people: 300 },
+  { re: /teatrul\s*verde|зелёный\s*театр/i, name: 'Teatrul Verde', lat: 47.0168, lon: 28.8143, people: 5000 },
+  { re: /zimbru|зимбру/i, name: 'Stadionul Zimbru', lat: 46.9803, lon: 28.8679, people: 6000 },
+  { re: /moldexpo|молдэкспо/i, name: 'CIE Moldexpo', lat: 47.0226, lon: 28.8038, people: 2000 },
+  { re: /sala\s*cu\s*org[aă]|органный\s*зал/i, name: 'Sala cu Orgă', lat: 47.0218, lon: 28.8359, people: 500 },
+  { re: /odeon|filarmonica|одеон/i, name: 'Centrul Cultural Odeon', lat: 47.0207, lon: 28.8388, people: 400 },
+  { re: /pman|marii\s*adun[aă]ri|pia[tț]a\s*central|maratonul\s*de\s*cr[aă]ciun/i, name: 'Piața Marii Adunări Naționale', lat: 47.0245, lon: 28.8324, people: 5000 },
+  { re: /studio\s*night/i, name: 'Studio Night Club', lat: 47.0215, lon: 28.8340, people: 400 },
+  { re: /sensi/i, name: 'Sensi Bar & Café', lat: 47.0285, lon: 28.8335, people: 250 },
+  { re: /satul\s*german/i, name: 'Satul German Arena', lat: 46.9535, lon: 28.9125, people: 800 },
+  { re: /beraria\s*chi[sș]in[aă]u|ber[aă]ria/i, name: 'Berăria Chișinău', lat: 47.0156, lon: 28.8497, people: 350 }
+];
+
+const NON_CHISINAU_RE = /\b(b[aă]l[tț]i|ungheni|cahul|orhei|soroca|comrat|edine[tț]|h[iî]nce[sș]ti|c[aă]u[sș]eni|str[aă][sș]eni|criuleni|ialoveni|anenii\s*noi|nisporeni|c[aă]l[aă]ra[sș]i|telene[sș]ti|flore[sș]ti|drochia|r[iî][sș]cani|glodeni|f[aă]le[sș]ti|s[iî]ngerei|rezina|[sș]old[aă]ne[sș]ti|dub[aă]sari|[sș]tefan\s*vod[aă]|cimi[sș]lia|leova|cantemir|taraclia|vulc[aă]ne[sș]ti|cead[iî]r|briceni|ocni[tț]a|dondu[sș]eni|tiraspol|bender|coste[sș]ti|bucure[sș]ti|ia[sș]i|cluj|timi[sș]oara|bra[sș]ov|odessa|odesa)\b/i;
+
+function resolveChisinauVenue(placeRaw, titleRaw, catSlug) {
+  const combined = `${placeRaw || ''} ${titleRaw || ''}`;
+  for (const v of CHISINAU_VENUES) {
+    if (v.re.test(combined)) return { ...v, matched: true };
+  }
+  const defaultPeople = catSlug === 'concerte' ? 700 : (catSlug === 'sport' ? 1500 : (catSlug === 'party' ? 350 : 300));
+  return {
+    name: placeRaw || 'Chișinău',
+    lat: 47.0245,
+    lon: 28.8322,
+    people: defaultPeople,
+    matched: false
+  };
+}
+
+function stableEventId(key) {
+  const h = crypto.createHash('md5').update(key).digest();
+  return (h.readUInt32BE(0) & 0x3fffffff) || 1;
+}
+
+async function fetchChisinauEvents() {
+  const fetchFn = typeof fetch === 'function' ? fetch : (await import('node-fetch')).default;
+  const headers = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' };
+  const events = [];
+  const seenTitleDay = new Set();
+  const seenVenueSlot = new Set();
+  const now = Date.now();
+  const maxFuture = now + 21 * 24 * 3600 * 1000;
+
+  // 0. Evenimente personalizate din Neon DB (dacă există)
   try {
-    const targetDeviceId = (payload && payload.device_id && payload.device_id !== 'unknown' && payload.device_id !== 'companion')
-      ? payload.device_id
-      : (await getRailwayActiveDeviceId());
-
-    const payloadWithDevice = Object.assign({}, payload, { device_id: targetDeviceId });
-
-    const fetchFn = typeof fetch === 'function' ? fetch : (await import('node-fetch')).default;
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 6500) : null;
-
-    const resp = await fetchFn(`${RAILWAY_HOST}${pathStr}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json; charset=utf-8',
-        'User-Agent': 'okhttp/4.12.0'
-      },
-      body: JSON.stringify(payloadWithDevice),
-      signal: controller ? controller.signal : undefined
-    });
-    if (timer) clearTimeout(timer);
-
-    if (resp && resp.ok) {
-      const data = await resp.json();
-      if (data && data.ok === false && data.message && (data.message.includes('подписк') || data.message.includes('триал')) && !isRetry) {
-        railwaySession.deviceId = null;
-        railwaySession.expires = 0;
-        await activateRailwayTrial(targetDeviceId);
-        return fetchFromRailway(pathStr, payload, true);
-      }
-      return data;
-    } else if (resp && (resp.status === 400 || resp.status === 403) && !isRetry) {
-      railwaySession.deviceId = null;
-      railwaySession.expires = 0;
-      await activateRailwayTrial(targetDeviceId);
-      return fetchFromRailway(pathStr, payload, true);
+    const customRes = await dbQuery(
+      "SELECT * FROM custom_events WHERE ends_ms > $1 AND status <> 'deleted' ORDER BY starts_ms ASC",
+      [now - 15 * 60 * 1000]
+    );
+    for (const r of customRes.rows) {
+      events.push({
+        id: Number(r.id) + 100000,
+        title: r.title,
+        place: r.place || 'Chișinău',
+        lat: r.lat != null ? Number(r.lat) : 47.0245,
+        lon: r.lon != null ? Number(r.lon) : 28.8322,
+        starts: Number(r.starts_ms),
+        ends: Number(r.ends_ms),
+        people: r.people != null ? Number(r.people) : 500,
+        note: r.note || '',
+        status: r.status || 'active'
+      });
     }
-  } catch (err) {}
-  return null;
+  } catch (e) {}
+
+  // 1. Fest.md (Concerte, Sport, Spectacole, Party în Chișinău)
+  const cats = [
+    { slug: 'concerte', label: 'Concert', durMin: 150 },
+    { slug: 'sport', label: 'Sport', durMin: 150 },
+    { slug: 'spectacole', label: 'Spectacol', durMin: 130 },
+    { slug: 'party', label: 'Party', durMin: 210 }
+  ];
+
+  await Promise.all(cats.map(async (c) => {
+    try {
+      const resp = await fetchFn(`https://fest.md/ro/evenimente/${c.slug}`, {
+        headers,
+        signal: AbortSignal.timeout(8000)
+      });
+      if (!resp.ok) return;
+      const html = await resp.text();
+      const itemRe = /<div class="block-item[^"]*">([\s\S]*?)<div class="clear"><\/div><\/div>/g;
+      let m;
+      while ((m = itemRe.exec(html)) !== null) {
+        const b = m[1];
+        const titleM = b.match(/<a class="title"[^>]*>([\s\S]*?)<\/a>/);
+        const dateM = b.match(/icon-calendar"><\/span><span[^>]*>([\s\S]*?)<\/span>/);
+        const placeM = b.match(/icon-pinpoint"><\/span><a[^>]*>([\s\S]*?)<\/a>/);
+        if (!titleM || !dateM) continue;
+
+        const title = titleM[1].replace(/<[^>]+>/g, '').replace(/&quot;/g, '"').replace(/&#039;/g, "'").replace(/&amp;/g, '&').trim();
+        const placeRaw = placeM ? placeM[1].replace(/<[^>]+>/g, '').replace(/&quot;/g, '"').replace(/&#039;/g, "'").replace(/&amp;/g, '&').trim() : '';
+        const dateStr = dateM[1].replace(/<[^>]+>/g, '').trim();
+
+        if (NON_CHISINAU_RE.test(title) || NON_CHISINAU_RE.test(placeRaw)) continue;
+
+        const dm = dateStr.toLowerCase().match(/(\d{1,2})\s+([a-zăâîșț]+)\s+(\d{4})(?:,\s*(\d{1,2}):(\d{2}))?/);
+        if (!dm) continue;
+        const day = Number(dm[1]);
+        const month = RO_MONTHS[dm[2]] || 1;
+        const year = Number(dm[3]);
+        const hour = dm[4] !== undefined ? Number(dm[4]) : 19;
+        const minute = dm[5] !== undefined ? Number(dm[5]) : 0;
+
+        const starts = chisinauEpochMs(year, month, day, hour, minute);
+        const ends = starts + c.durMin * 60 * 1000;
+        if (ends < now - 15 * 60 * 1000 || starts > maxFuture) continue;
+
+        const venue = resolveChisinauVenue(placeRaw, title, c.slug);
+        const titleKey = `${title.toLowerCase().replace(/[^a-z0-9ăâîșțа-яё]/gi, '').slice(0, 24)}_${year}-${month}-${day}`;
+        const slotKey = venue.matched ? `${venue.lat.toFixed(4)}_${venue.lon.toFixed(4)}_${Math.round(starts / 1800000)}` : null;
+
+        if (seenTitleDay.has(titleKey) || (slotKey && seenVenueSlot.has(slotKey))) continue;
+        seenTitleDay.add(titleKey);
+        if (slotKey) seenVenueSlot.add(slotKey);
+
+        events.push({
+          id: stableEventId(titleKey),
+          title,
+          place: placeRaw || venue.name,
+          lat: venue.lat,
+          lon: venue.lon,
+          starts,
+          ends,
+          people: venue.people,
+          note: c.label,
+          status: 'active'
+        });
+      }
+    } catch (e) {}
+  }));
+
+  // 2. iTicket.md (Concerte mari, Arena Chișinău, Palatul Național, Sport, Teatre)
+  try {
+    const itResp = await fetchFn('https://iticket.md/ro/events', {
+      headers,
+      signal: AbortSignal.timeout(8000)
+    });
+    if (itResp.ok) {
+      const itHtml = await itResp.text();
+      const chunks = itHtml.split('<div class="card">').slice(1);
+      for (const ch of chunks) {
+        const nameM = ch.match(/<meta itemprop="name" content="([^"]+)"/);
+        const startM = ch.match(/<meta itemprop="startDate" content="([^"]+)"/);
+        const endM = ch.match(/<meta itemprop="endDate" content="([^"]+)"/);
+        const locM = ch.match(/<div class="location">([\s\S]*?)<\/div>/);
+        const catM = ch.match(/<div class="card-category">([\s\S]*?)<\/div>/);
+        if (!nameM || !startM) continue;
+
+        const title = nameM[1].replace(/&quot;/g, '"').replace(/&#039;/g, "'").replace(/&amp;/g, '&').trim();
+        const placeRaw = locM ? locM[1].replace(/<!--[\s\S]*?-->/g, '').replace(/<[^>]+>/g, '').replace(/&quot;/g, '"').trim() : '';
+        const catRaw = catM ? catM[1].replace(/<[^>]+>/g, '').trim() : 'Eveniment';
+
+        if (NON_CHISINAU_RE.test(title) || NON_CHISINAU_RE.test(placeRaw)) continue;
+        if (!/concert|teatr|sport|festival|stand|show|spectacol|party/i.test(catRaw)) continue;
+        if (/atelier|master[\s-]*klass|мастер[\s-]*класс|curs\s+de|gr[aă]dina\s+zoologic/i.test(title)) continue;
+
+        const starts = new Date(startM[1]).getTime();
+        const rawEnd = endM ? new Date(endM[1]).getTime() : (starts + 150 * 60 * 1000);
+        if (isNaN(starts) || (rawEnd - starts > 30 * 3600 * 1000)) continue;
+        const ends = (rawEnd > starts && rawEnd - starts <= 8 * 3600 * 1000) ? rawEnd : (starts + 150 * 60 * 1000);
+
+        if (ends < now - 15 * 60 * 1000 || starts > maxFuture) continue;
+
+        const venue = resolveChisinauVenue(placeRaw, title, /concert/i.test(catRaw) ? 'concerte' : 'spectacole');
+        const dtStr = formatEpochChisinau(starts).slice(0, 10);
+        const titleKey = `${title.toLowerCase().replace(/[^a-z0-9ăâîșțа-яё]/gi, '').slice(0, 24)}_${dtStr}`;
+        const slotKey = venue.matched ? `${venue.lat.toFixed(4)}_${venue.lon.toFixed(4)}_${Math.round(starts / 1800000)}` : null;
+
+        if (seenTitleDay.has(titleKey) || (slotKey && seenVenueSlot.has(slotKey))) continue;
+        seenTitleDay.add(titleKey);
+        if (slotKey) seenVenueSlot.add(slotKey);
+
+        events.push({
+          id: stableEventId(titleKey),
+          title,
+          place: placeRaw || venue.name,
+          lat: venue.lat,
+          lon: venue.lon,
+          starts,
+          ends,
+          people: venue.people,
+          note: catRaw,
+          status: 'active'
+        });
+      }
+    }
+  } catch (e) {}
+
+  events.sort((a, b) => a.starts - b.starts);
+  return events;
 }
 
 // API ROUTES - PENTRU APLICAȚIA ANDROID (SHS)
@@ -496,39 +1126,17 @@ app.post('/api/request-trial', async (req, res) => {
 // 2.1. Activare Licență prin Cheie (Key Activation)
 app.post(['/api/activate-device', '/api/license/activate'], async (req, res) => {
   try {
-    const { key, device_id, nonce } = req.body;
-    const cleanKey = (key || '').trim().toUpperCase();
+    const { device_id } = req.body;
     const cleanDev = (device_id || '').trim();
 
     if (!cleanDev) return res.status(400).json({ valid: false, message: 'Lipsește device_id' });
 
     await getOrCreateDevice(cleanDev, req.body.device_info || req.body, req);
 
-    // Nu acceptăm chei hardcodate sau uși din spate! Orice cheie este verificată strict prin Railway sau baza de date.
-    const railwayResp = await fetchFromRailway('/api/activate-device', req.body);
-    if (railwayResp && railwayResp.valid) {
-      const days = railwayResp.days || 30;
-      const expires = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
-      await dbQuery(`
-        INSERT INTO subscriptions (device_id, valid_until, radar_valid_until, cancel_valid_until, is_trial, plan_name, updated_at)
-        VALUES ($1, $2, $2, $2, FALSE, $3, NOW())
-        ON CONFLICT (device_id) DO UPDATE SET 
-          valid_until = EXCLUDED.valid_until, 
-          radar_valid_until = EXCLUDED.radar_valid_until, 
-          cancel_valid_until = EXCLUDED.cancel_valid_until, 
-          is_trial = FALSE, 
-          plan_name = EXCLUDED.plan_name, 
-          updated_at = NOW()
-      `, [cleanDev, expires, `Abonament ${days} Zile`]);
-      return res.json(railwayResp);
-    } else if (railwayResp) {
-      return res.json(railwayResp);
-    }
-
     res.json({
       ok: false,
       valid: false,
-      message: 'Cheie de licență invalidă sau deja utilizată!'
+      message: 'Activarea abonamentului se face prin administrator (@neki002 pe Telegram).'
     });
   } catch (err) {
     console.error('[ACTIVATE DEVICE ERROR]', err);
@@ -565,190 +1173,331 @@ app.get(['/api/app-config', '/api/app/config'], async (req, res) => {
   });
 });
 
-// 4. Verificare Client (Bază de Date Railway + Neon Cache)
+// Helper intern: obține sumarul consolidat al unui client din Neon PostgreSQL
+async function getClientSummaryFromDb(rawPhone, deviceId) {
+  const phone = normalizeMoldovaPhone(rawPhone);
+  const rawClean = String(rawPhone || '').replace(/[^\d+]/g, '');
+  const digitsOnly = phone.replace(/\D/g, '');
+  const last8 = digitsOnly.length >= 8 ? digitsOnly.slice(-8) : '';
+
+  const res = await dbQuery(
+    `SELECT * FROM clients
+     WHERE phone = $1
+        OR ($2 <> '' AND phone = $2)
+        OR (LENGTH($3) = 8 AND LENGTH(phone) <= 13 AND RIGHT(phone, 8) = $3)
+     ORDER BY updated_at DESC`,
+    [phone, rawClean, last8]
+  );
+
+  if (res.rows.length === 0) {
+    return { ok: true, phone, tags: {}, mine: [], reviews: [] };
+  }
+
+  const mergedTags = {};
+  const mineSet = new Set();
+  const seenTexts = new Set();
+  const mergedReviews = [];
+
+  for (const row of res.rows) {
+    const rTags = row.tags && typeof row.tags === 'object' ? row.tags : {};
+    for (const [k, cnt] of Object.entries(rTags)) {
+      const mk = mapLegacyTagKey(k);
+      const n = Number(cnt) || 0;
+      if (mk && n > 0) {
+        mergedTags[mk] = Math.max(mergedTags[mk] || 0, n);
+      }
+    }
+
+    const uTags = row.user_tags && typeof row.user_tags === 'object' ? row.user_tags : {};
+    if (deviceId && Array.isArray(uTags[deviceId])) {
+      for (const ut of uTags[deviceId]) {
+        const mk = mapLegacyTagKey(ut);
+        if (mk) mineSet.add(mk);
+      }
+    }
+
+    const rReviews = Array.isArray(row.reviews) ? row.reviews : [];
+    for (const rev of rReviews) {
+      if (!rev || !rev.text) continue;
+      const txt = String(rev.text).trim();
+      if (!txt || seenTexts.has(txt)) continue;
+      seenTexts.add(txt);
+      mergedReviews.push({
+        text: txt,
+        ts: rev.ts || new Date().toISOString(),
+        mine: Boolean(rev.mine || (deviceId && rev.device_id === deviceId)),
+        admin: Boolean(rev.admin)
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    phone,
+    tags: mergedTags,
+    mine: [...mineSet],
+    reviews: mergedReviews
+  };
+}
+
+// 4. Verificare Client (Neon PostgreSQL cu normalizare numere MD 06x / +3736x)
 app.post('/api/clients/check', async (req, res) => {
-  const rawPhone = (req.body.phone || '').trim();
-  const deviceId = (req.body.device_id || 'unknown').trim();
-  const phone = rawPhone.replace(/[^\d+]/g, '');
-
-  if (!phone) return res.json({ ok: false, message: 'Număr lipsă' });
-
-  // 1. Verifică pe Railway în timp real
-  let origData = null;
   try {
-    origData = await fetchFromRailway('/api/clients/check', { phone: phone, device_id: deviceId });
-  } catch (e) {}
+    const rawPhone = (req.body.phone || '').trim();
+    const deviceId = (req.body.device_id || 'unknown').trim();
+    const phone = normalizeMoldovaPhone(rawPhone);
 
-  if (origData && origData.ok) {
-    // Salvează în Neon
-    await dbQuery(`
-      INSERT INTO clients (phone, tags, reviews, updated_at)
-      VALUES ($1, $2::jsonb, $3::jsonb, NOW())
-      ON CONFLICT (phone) DO UPDATE SET tags = EXCLUDED.tags, reviews = EXCLUDED.reviews, updated_at = NOW()
-    `, [phone, JSON.stringify(origData.tags || {}), JSON.stringify(origData.reviews || [])]);
+    if (!phone) return res.json({ ok: false, message: 'Număr lipsă' });
 
-    return res.json({
-      ok: true,
-      phone: phone,
-      tags: origData.tags || {},
-      mine: origData.mine || [],
-      reviews: origData.reviews || []
-    });
+    const summary = await getClientSummaryFromDb(rawPhone, deviceId);
+    res.json(summary);
+  } catch (err) {
+    console.error('[CLIENTS CHECK ERROR]', err.message);
+    res.json({ ok: true, phone: normalizeMoldovaPhone(req.body.phone), tags: {}, mine: [], reviews: [] });
   }
-
-  // Fallback Neon DB
-  const localRes = await dbQuery('SELECT * FROM clients WHERE phone = $1', [phone]);
-  if (localRes.rows.length > 0) {
-    const r = localRes.rows[0];
-    return res.json({
-      ok: true,
-      phone: phone,
-      tags: r.tags || {},
-      mine: (r.user_tags && r.user_tags[deviceId]) || [],
-      reviews: r.reviews || []
-    });
-  }
-
-  res.json({ ok: true, phone: phone, tags: {}, mine: [], reviews: [] });
 });
 
-// 5. Etichetare Client (cu Auto-Confirmare 2 Voturi pentru Etichete Negative)
-const NEGATIVE_TAGS = ['slow', 'noshow', 'rude', 'unpaid'];
-
+// 5. Etichetare Client (Salvare directă în Neon PostgreSQL)
 app.post('/api/clients/tag', async (req, res) => {
-  const rawPhone = (req.body.phone || '').trim();
-  const tag = (req.body.tag || '').trim();
-  const on = req.body.on !== undefined ? !!req.body.on : (req.body.value !== false);
-  const deviceId = (req.body.device_id || 'unknown').trim();
-  const phone = rawPhone.replace(/[^\d+]/g, '');
-
-  if (!phone || !tag) return res.json({ ok: false, message: 'Date incomplete' });
-
-  let railwayData = null;
   try {
-    railwayData = await fetchFromRailway('/api/clients/tag', { phone, tag, on, device_id: deviceId });
+    const rawPhone = (req.body.phone || '').trim();
+    const tag = mapLegacyTagKey(req.body.tag || '');
+    const on = req.body.on !== undefined ? !!req.body.on : (req.body.value !== false);
+    const deviceId = (req.body.device_id || 'unknown').trim();
+    const phone = normalizeMoldovaPhone(rawPhone);
 
-    // Serverul original Railway are prag minim de 2 șoferi pentru etichete negative.
-    // Trimitem confirmarea automată pentru ca eticheta negativă să apară instantaneu pentru toți:
-    if (NEGATIVE_TAGS.includes(tag)) {
-      const helperId = 'shs_verifier_' + (deviceId ? deviceId.slice(0, 8) : 'companion');
-      try {
-        await fetchFromRailway('/api/clients/tag', { phone, tag, on, device_id: helperId });
-        const fresh = await fetchFromRailway('/api/clients/check', { phone, device_id: deviceId });
-        if (fresh && fresh.ok && railwayData) {
-          railwayData.tags = fresh.tags || {};
-        }
-      } catch (errHelper) {}
+    if (!phone || !tag) return res.json({ ok: false, message: 'Date incomplete' });
+
+    const existingRes = await dbQuery('SELECT * FROM clients WHERE phone = $1', [phone]);
+    const row = existingRes.rows.length > 0
+      ? existingRes.rows[0]
+      : { tags: {}, user_tags: {}, reviews: [] };
+
+    const tags = (row.tags && typeof row.tags === 'object') ? { ...row.tags } : {};
+    const userTags = (row.user_tags && typeof row.user_tags === 'object') ? { ...row.user_tags } : {};
+    const reviews = Array.isArray(row.reviews) ? row.reviews : [];
+
+    const myList = Array.isArray(userTags[deviceId]) ? [...userTags[deviceId]] : [];
+    const alreadyHas = myList.includes(tag);
+
+    if (on && !alreadyHas) {
+      myList.push(tag);
+      userTags[deviceId] = myList;
+      tags[tag] = (Number(tags[tag]) || 0) + 1;
+    } else if (!on && alreadyHas) {
+      userTags[deviceId] = myList.filter(t => t !== tag);
+      const nextCnt = Math.max(0, (Number(tags[tag]) || 1) - 1);
+      if (nextCnt === 0) delete tags[tag];
+      else tags[tag] = nextCnt;
+    } else if (on && alreadyHas && !tags[tag]) {
+      tags[tag] = 1;
+    }
+
+    await dbQuery(`
+      INSERT INTO clients (phone, tags, user_tags, reviews, updated_at)
+      VALUES ($1, $2::jsonb, $3::jsonb, $4::jsonb, NOW())
+      ON CONFLICT (phone) DO UPDATE SET
+        tags = EXCLUDED.tags,
+        user_tags = EXCLUDED.user_tags,
+        updated_at = NOW()
+    `, [phone, JSON.stringify(tags), JSON.stringify(userTags), JSON.stringify(reviews)]);
+
+    if (on && deviceId && deviceId !== 'unknown') {
+      await recordContestClient(deviceId, phone);
+    }
+
+    const summary = await getClientSummaryFromDb(phone, deviceId);
+    res.json(summary);
+  } catch (err) {
+    console.error('[CLIENTS TAG ERROR]', err.message);
+    res.status(500).json({ ok: false, message: err.message });
+  }
+});
+
+// 6. Recenzie Client (Salvare directă în Neon PostgreSQL)
+app.post('/api/clients/review', async (req, res) => {
+  try {
+    const rawPhone = (req.body.phone || '').trim();
+    const text = (req.body.text || '').trim();
+    const deviceId = (req.body.device_id || 'unknown').trim();
+    const phone = normalizeMoldovaPhone(rawPhone);
+
+    if (!phone || !text) return res.json({ ok: false, message: 'Date incomplete' });
+
+    const existingRes = await dbQuery('SELECT * FROM clients WHERE phone = $1', [phone]);
+    const row = existingRes.rows.length > 0
+      ? existingRes.rows[0]
+      : { tags: {}, user_tags: {}, reviews: [] };
+
+    const tags = (row.tags && typeof row.tags === 'object') ? row.tags : {};
+    const userTags = (row.user_tags && typeof row.user_tags === 'object') ? row.user_tags : {};
+    const reviews = Array.isArray(row.reviews) ? [...row.reviews] : [];
+
+    reviews.unshift({
+      text,
+      ts: new Date().toISOString(),
+      device_id: deviceId,
+      admin: false
+    });
+
+    await dbQuery(`
+      INSERT INTO clients (phone, tags, user_tags, reviews, updated_at)
+      VALUES ($1, $2::jsonb, $3::jsonb, $4::jsonb, NOW())
+      ON CONFLICT (phone) DO UPDATE SET
+        reviews = EXCLUDED.reviews,
+        updated_at = NOW()
+    `, [phone, JSON.stringify(tags), JSON.stringify(userTags), JSON.stringify(reviews)]);
+
+    if (deviceId && deviceId !== 'unknown') {
+      await recordContestClient(deviceId, phone);
+    }
+
+    const summary = await getClientSummaryFromDb(phone, deviceId);
+    res.json(summary);
+  } catch (err) {
+    console.error('[CLIENTS REVIEW ERROR]', err.message);
+    res.status(500).json({ ok: false, message: err.message });
+  }
+});
+
+// ============================================================================
+// SERVICII COMUNITATE: AEROPORT CHIȘINĂU LIVE, EVENIMENTE & CONCURS
+// ============================================================================
+
+let airportFlightsCache = { flights: null, ts: 0 };
+let eventsCache = { events: null, ts: 0 };
+
+// 7.1. Aeroport Chișinău (RMO) - Tablou Sosiri Live & Coadă Taxi SHS
+app.post('/api/airport/status', async (req, res) => {
+  try {
+    const now = Date.now();
+    let flights = airportFlightsCache.flights;
+
+    if (!flights || (now - airportFlightsCache.ts > 180000)) {
+      const fresh = await fetchChisinauAirportFlights();
+      if (fresh && fresh.length > 0) {
+        flights = fresh;
+        airportFlightsCache = { flights: fresh, ts: now };
+      }
+    }
+
+    const queueCount = await countActiveAirportDrivers();
+    const taxiQueue = getTaxiQueueSummary();
+
+    res.json({
+      ok: true,
+      queue: queueCount,
+      taxi_queue: taxiQueue,
+      flights: flights || []
+    });
+  } catch (err) {
+    console.error('[AIRPORT STATUS ERROR]', err.message);
+    res.json({
+      ok: true,
+      queue: 0,
+      taxi_queue: getTaxiQueueSummary(),
+      flights: airportFlightsCache.flights || []
+    });
+  }
+});
+
+app.post('/api/airport/queue', (req, res) => {
+  try {
+    const deviceId = (req.body && req.body.device_id ? String(req.body.device_id) : 'driver').trim();
+    if (deviceId) airportPings.set(deviceId, Date.now());
+    recordTaxiQueuePayload(deviceId, req.body);
+  } catch (e) {}
+  res.json({ ok: true });
+});
+
+app.post('/api/airport/ping', (req, res) => {
+  try {
+    const deviceId = (req.body && req.body.device_id ? String(req.body.device_id) : '').trim();
+    if (deviceId) airportPings.set(deviceId, Date.now());
+  } catch (e) {}
+  res.json({ ok: true });
+});
+
+// 7.2. Evenimente & Concerte Chișinău Live (Fest.md + iTicket.md + Neon DB)
+app.post('/api/events/list', async (req, res) => {
+  try {
+    const now = Date.now();
+    let events = eventsCache.events;
+
+    if (!events || (now - eventsCache.ts > 900000)) {
+      const fresh = await fetchChisinauEvents();
+      if (fresh && fresh.length > 0) {
+        events = fresh;
+        eventsCache = { events: fresh, ts: now };
+      }
+    }
+
+    res.json({
+      ok: true,
+      events: events || []
+    });
+  } catch (err) {
+    console.error('[EVENTS LIST ERROR]', err.message);
+    res.json({ ok: true, events: eventsCache.events || [] });
+  }
+});
+
+// 7.3. Clasament Concurs Șoferi SHS (Neon DB)
+app.post('/api/contest', async (req, res) => {
+  try {
+    const deviceId = (req.body && req.body.device_id ? String(req.body.device_id) : '').trim();
+    const kvRes = await dbQuery("SELECT data FROM kv WHERE name = 'contest_drivers'");
+    const drivers = (kvRes.rows.length > 0 && kvRes.rows[0].data && typeof kvRes.rows[0].data === 'object')
+      ? kvRes.rows[0].data
+      : {};
+
+    const ranked = Object.entries(drivers)
+      .map(([devId, info]) => ({
+        devId,
+        count: Array.isArray(info && info.clients) ? info.clients.length : 0
+      }))
+      .filter(x => x.count > 0)
+      .sort((a, b) => b.count - a.count);
+
+    const top = ranked.slice(0, 10).map((item, idx) => ({
+      place: idx + 1,
+      name: `Șofer …${item.devId.slice(-4)}`,
+      n: item.count,
+      me: item.devId === deviceId
+    }));
+
+    const myIdx = ranked.findIndex(x => x.devId === deviceId);
+    const myEntry = myIdx >= 0
+      ? { place: myIdx + 1, count: ranked[myIdx].count }
+      : { place: 0, count: 0 };
+
+    res.json({
+      ok: true,
+      on: true,
+      prize: '30 zile Radar + Anulare gratuit',
+      count: ranked.reduce((acc, x) => acc + x.count, 0),
+      top,
+      my: myEntry
+    });
+  } catch (err) {
+    console.error('[CONTEST ERROR]', err.message);
+    res.json({ ok: true, on: false, top: [], count: 0, my: { place: 0, count: 0 } });
+  }
+});
+
+// 7.4. Înregistrare Apel Client & Rute Auxiliare Comunitate
+app.post('/api/clients/call', async (req, res) => {
+  try {
+    const deviceId = (req.body && req.body.device_id ? String(req.body.device_id) : '').trim();
+    const rawPhone = (req.body && req.body.phone ? String(req.body.phone) : '').trim();
+    if (deviceId && rawPhone) {
+      await recordContestClient(deviceId, rawPhone);
     }
   } catch (e) {}
-
-  if (railwayData && railwayData.ok) {
-    // Salvează în Neon
-    await dbQuery(`
-      INSERT INTO clients (phone, tags, updated_at)
-      VALUES ($1, $2::jsonb, NOW())
-      ON CONFLICT (phone) DO UPDATE SET tags = EXCLUDED.tags, updated_at = NOW()
-    `, [phone, JSON.stringify(railwayData.tags || {})]);
-
-    return res.json(railwayData);
-  }
-
-  // Fallback local Neon
-  res.json({ ok: true, phone: phone, tags: { [tag]: on ? 1 : 0 }, mine: on ? [tag] : [] });
-});
-
-// 6. Recenzie Client
-app.post('/api/clients/review', async (req, res) => {
-  const rawPhone = (req.body.phone || '').trim();
-  const text = (req.body.text || '').trim();
-  const deviceId = (req.body.device_id || 'unknown').trim();
-  const phone = rawPhone.replace(/[^\d+]/g, '');
-
-  if (!phone || !text) return res.json({ ok: false, message: 'Date incomplete' });
-
-  let railwayData = null;
-  try {
-    railwayData = await fetchFromRailway('/api/clients/review', { phone, text, device_id: deviceId });
-  } catch (e) {}
-
-  if (railwayData && railwayData.ok) {
-    return res.json(railwayData);
-  }
-  res.json({ ok: true, phone: phone, reviews: [{ text, ts: new Date().toISOString(), mine: true }] });
-});
-
-// ============================================================================
-// SERVICII COMUNITATE: AEROPORT, EVENIMENTE, CONCURS & SOCIAL
-// ============================================================================
-
-// Cache-uri în memorie pentru performanță instantanee și protecție anti-crash
-let airportCache = { data: null, ts: 0 };
-let eventsCache = { data: null, ts: 0 };
-let contestCache = { data: null, ts: 0 };
-
-// 7.1. Aeroport Chișinău - Tablou Zboruri Live & Coadă Taxi
-app.post('/api/airport/status', async (req, res) => {
-  const now = Date.now();
-  if (airportCache.data && (now - airportCache.ts < 60000)) {
-    return res.json(airportCache.data);
-  }
-  const data = await fetchFromRailway('/api/airport/status', req.body);
-  if (data && data.ok) {
-    airportCache.data = data;
-    airportCache.ts = now;
-    return res.json(data);
-  }
-  if (airportCache.data) return res.json(airportCache.data);
-  res.json({ ok: true, queue: 0, taxi_queue: { econom: null, comfort: null, comfortplus: null }, flights: [] });
-});
-
-app.post('/api/airport/queue', async (req, res) => {
-  const data = await fetchFromRailway('/api/airport/queue', req.body);
-  if (data) return res.json(data);
   res.json({ ok: true });
 });
 
-app.post('/api/airport/ping', async (req, res) => {
-  const data = await fetchFromRailway('/api/airport/ping', req.body);
-  if (data) return res.json(data);
-  res.json({ ok: true });
-});
-
-// 7.2. Evenimente & Concerte Chișinău (Concerte, Meciuri, Expoziții)
-app.post('/api/events/list', async (req, res) => {
-  const now = Date.now();
-  if (eventsCache.data && (now - eventsCache.ts < 180000)) {
-    return res.json(eventsCache.data);
-  }
-  const data = await fetchFromRailway('/api/events/list', req.body);
-  if (data && data.ok) {
-    eventsCache.data = data;
-    eventsCache.ts = now;
-    return res.json(data);
-  }
-  if (eventsCache.data) return res.json(eventsCache.data);
-  res.json({ ok: true, events: [] });
-});
-
-// 7.3. Clasament Concurs Șoferi
-app.post('/api/contest', async (req, res) => {
-  const now = Date.now();
-  if (contestCache.data && (now - contestCache.ts < 60000)) {
-    return res.json(contestCache.data);
-  }
-  const data = await fetchFromRailway('/api/contest', req.body);
-  if (data && data.ok) {
-    contestCache.data = data;
-    contestCache.ts = now;
-    return res.json(data);
-  }
-  if (contestCache.data) return res.json(contestCache.data);
-  res.json({ ok: true, on: false, top: [], count: 0, my: { place: 0, count: 0 } });
-});
-
-// 7.4. Servicii Sociale, Rapoarte Drum, Ajutor Trafic, Chat, Locuri & Trasee
 app.post([
-  '/api/clients/call',
   '/api/chat/*',
   '/api/places/*',
   '/api/help/*',
@@ -763,11 +1512,7 @@ app.post([
   '/api/geocode/learn',
   '/api/geocode',
   '/api/geocode/miss'
-], async (req, res) => {
-  try {
-    const data = await fetchFromRailway(req.path, req.body);
-    if (data) return res.json(data);
-  } catch (e) {}
+], (req, res) => {
   res.json({ ok: true, found: false });
 });
 
