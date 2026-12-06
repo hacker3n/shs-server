@@ -540,11 +540,11 @@ app.post(['/api/activate-device', '/api/license/activate'], async (req, res) => 
 app.get(['/api/app-config', '/api/app/config'], async (req, res) => {
   const cfg = await getAppConfig();
   res.json({
-    latest_version_code: Math.max(parseInt(cfg.latest_version_code || '47', 10), 47),
-    latest_version_name: '2.6.9.22',
-    update_url: cfg.update_url || 'https://shs-server.onrender.com/download/SHS_Final.apk',
-    apk_url: cfg.update_url || 'https://shs-server.onrender.com/download/SHS_Final.apk',
-    update_notes: cfg.update_notes || '',
+    latest_version_code: 50,
+    latest_version_name: '2.6.9.23',
+    update_url: 'https://shs-server.onrender.com/download/SHS_Final.apk',
+    apk_url: 'https://shs-server.onrender.com/download/SHS_Final.apk',
+    update_notes: 'Actualizare SHS 2.6.9.23: Mod Avion Auto (2.6.8) separat de 2.6, buton Sing (oscilație viteză 3x/sec) și widget plutitor Viteza Internet Live.',
     telegram: cfg.telegram_support_user || 'neki002',
     group_url: `https://t.me/${cfg.telegram_support_user || 'neki002'}`,
     shared_geocoder: true,
@@ -876,7 +876,7 @@ app.get('/api/crashes', (req, res) => {
 // ============================================================================
 // 8. Dynamic Remote Core Loader (Anti-Hack / Remote DEX & Separate Subscriptions)
 // ============================================================================
-const CORE_VERSION = "2.6.9.22";
+const CORE_VERSION = "2.6.9.23";
 
 // Verificare Licență Dispozitiv (Radar & Anulare Separate)
 app.post(['/api/core/check', '/api/core/status'], async (req, res) => {
