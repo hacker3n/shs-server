@@ -1148,11 +1148,11 @@ app.post(['/api/activate-device', '/api/license/activate'], async (req, res) => 
 app.get(['/api/app-config', '/api/app/config'], async (req, res) => {
   const cfg = await getAppConfig();
   res.json({
-    latest_version_code: 53,
-    latest_version_name: '2.6.9.26',
+    latest_version_code: 54,
+    latest_version_name: '2.6.9.27',
     update_url: 'https://shs-server.onrender.com/download/SHS_Final.apk',
     apk_url: 'https://shs-server.onrender.com/download/SHS_Final.apk',
-    update_notes: 'Actualizare SHS 2.6.9.26: Selector Stânga (Standard) / Dreapta (Xiaomi & panou împărțit) lângă Mod Avion pentru deschiderea exactă a Quick Settings.',
+    update_notes: 'Actualizare SHS 2.6.9.27: Activare permisiune gesturi Xiaomi pentru panoul Quick Settings din dreapta și selector curat Stânga / Dreapta lângă Mod Avion.',
     telegram: cfg.telegram_support_user || 'neki002',
     group_url: `https://t.me/${cfg.telegram_support_user || 'neki002'}`,
     shared_geocoder: true,
@@ -1621,7 +1621,7 @@ app.get('/api/crashes', (req, res) => {
 // ============================================================================
 // 8. Dynamic Remote Core Loader (Anti-Hack / Remote DEX & Separate Subscriptions)
 // ============================================================================
-const CORE_VERSION = "2.6.9.26";
+const CORE_VERSION = "2.6.9.27";
 
 // Verificare Licență Dispozitiv (Radar & Anulare Separate)
 app.post(['/api/core/check', '/api/core/status'], async (req, res) => {
